@@ -46,6 +46,7 @@ add_library(shaketune_core STATIC
   src/input_shaping.cpp
   src/klipper_client.cpp
   src/macro_service.cpp
+  src/measurement_quality.cpp
   src/peaks.cpp
   src/recording.cpp
   src/resonance_test.cpp

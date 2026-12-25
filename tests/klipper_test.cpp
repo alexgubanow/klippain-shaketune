@@ -103,6 +103,10 @@ nlohmann::json success(const nlohmann::json& request, const nlohmann::json& resu
     return {{"id", request["id"]}, {"result", result}};
 }
 
+nlohmann::json sample_batch(const nlohmann::json& samples) {
+    return {{"subscription", 1}, {"params", {{"data", samples}}}};
+}
+
 nlohmann::json tester_section() {
     return {{"min_freq", 5.0},
             {"max_freq", 135.0},
@@ -198,6 +202,9 @@ TEST_CASE("a resonance test shakes with G-code and keeps the samples itself") {
         shaketune::translate_to_gcode(shaketune::plan_vibration_sweep(printer.tester.sweep),
                                       {0.0, 1.0, 0.0}, 3000.0)
             .duration_seconds;
+    shaketune::ResonanceTestSettings settings;
+    settings.hertz_per_second = 1.0;
+    double standstill_noise = 100.0;
     int stall_count_after_motion = 0;
     double print_time = 100.0;
     int stall_count = 0;
@@ -222,9 +229,7 @@ TEST_CASE("a resonance test shakes with G-code and keeps the samples itself") {
             CHECK(request["params"]["sensor"] == "bed");
             return std::vector<nlohmann::json>{
                 done,
-                {{"subscription", 1},
-                 {"params", {{"data", {{99.0, 1, 1, 1}, {100.5, 2, 3, 4}, {101.0, 5, 6, 7}}}}}},
-                {{"subscription", 1}, {"params", {{"data", {{102.0, 1, 1, 1}}}}}}};
+                sample_batch({{99.5, standstill_noise, 1, 1}, {100.0, -standstill_noise, 1, 1}})};
         }
         if (method != "gcode/script") {
             return std::vector<nlohmann::json>{done};
@@ -233,6 +238,9 @@ TEST_CASE("a resonance test shakes with G-code and keeps the samples itself") {
         if (scripts.back() == "M400") {
             print_time = 100.2 + planned_seconds;
             stall_count = stall_count_after_motion;
+            return std::vector<nlohmann::json>{
+                sample_batch({{100.1, 1, 1, 1}, {100.5, 2, 3, 4}, {101.0, 5, 6, 7}}),
+                sample_batch({{102.0, 1, 1, 1}}), done};
         }
         if (scripts.back() == "SET_INPUT_SHAPER") {
             return std::vector<nlohmann::json>{
@@ -245,19 +253,26 @@ TEST_CASE("a resonance test shakes with G-code and keeps the samples itself") {
 
     SUBCASE("undisturbed") {
         const shaketune::AccelerometerRecording recording =
-            shaketune::run_resonance_test(klipper, printer, 'y', {}, [](std::string_view) {});
+            shaketune::run_resonance_test(klipper, printer, 'y', settings, [](std::string_view) {});
         CHECK(recording.time_seconds == std::vector<double>{100.5, 101.0});
         CHECK(recording.acceleration_xyz[2] == std::vector<double>{4.0, 7.0});
         CHECK(scripts[1].find("G1 X150.000000 Y150.000000 Z19.900000 F3000.000") !=
               std::string::npos);
         CHECK(scripts[2] == "SET_INPUT_SHAPER SHAPER_FREQ_X=0");
-        CHECK(scripts[5].find("G1 Y") != std::string::npos);
-        CHECK(scripts[5].find('X') == std::string::npos);
+        CHECK(scripts[6].find("G1 Y") != std::string::npos);
+        CHECK(scripts[6].find('X') == std::string::npos);
+    }
+    SUBCASE("the accelerometer is noisy") {
+        standstill_noise = 9000.0;
+        CHECK_THROWS_AS(
+            shaketune::run_resonance_test(klipper, printer, 'y', settings, [](std::string_view) {}),
+            std::runtime_error);
+        CHECK(scripts[scripts.size() - 2] == "G4 P1000\nM400");
     }
     SUBCASE("Klipper ran out of moves") {
         stall_count_after_motion = 1;
         CHECK_THROWS_AS(
-            shaketune::run_resonance_test(klipper, printer, 'y', {}, [](std::string_view) {}),
+            shaketune::run_resonance_test(klipper, printer, 'y', settings, [](std::string_view) {}),
             std::runtime_error);
     }
     CHECK(scripts.back() ==

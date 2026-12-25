@@ -15,6 +15,8 @@ namespace shaketune {
 namespace {
 
 constexpr std::string_view kGcodeStateName = "SHAKETUNE";
+constexpr double kDefaultHertzPerSecond = 8.0;
+constexpr double kStandstillSeconds = 1.0;
 constexpr double kLongestStartDelaySeconds = 1.0;
 constexpr double kDurationToleranceSeconds = 0.02;
 
@@ -66,7 +68,7 @@ VibrationSweep chosen_sweep(const VibrationSweep& configured,
     return {
         .start_frequency_hz = settings.start_frequency_hz.value_or(configured.start_frequency_hz),
         .end_frequency_hz = settings.end_frequency_hz.value_or(configured.end_frequency_hz),
-        .hertz_per_second = settings.hertz_per_second.value_or(configured.hertz_per_second),
+        .hertz_per_second = settings.hertz_per_second.value_or(kDefaultHertzPerSecond),
         .acceleration_per_hertz =
             settings.acceleration_per_hertz.value_or(configured.acceleration_per_hertz),
         .sweeping_acceleration = configured.sweeping_acceleration,
@@ -99,19 +101,33 @@ void require_undisturbed(const MotionState& before, const MotionState& after,
     }
 }
 
+void require_quiet_standstill(KlipperClient& klipper, AccelerometerStream& samples,
+                              double acceleration_per_hertz) {
+    klipper.run_gcode(fmt::format("G4 P{:.0f}\nM400", kStandstillSeconds * 1000.0));
+    const double end_time = query_motion(klipper).print_time;
+    samples.wait_until_received(end_time);
+    require_low_noise(samples.take_recording(end_time - kStandstillSeconds, end_time),
+                      acceleration_per_hertz);
+}
+
 AccelerometerRecording move_and_record(KlipperClient& klipper, const GcodeMotion& motion,
                                        std::string_view accelerometer,
+                                       double acceleration_per_hertz,
                                        const std::function<void(std::string_view)>& on_progress) {
     klipper.run_gcode(
         velocity_limit_command(motion.max_speed + 1.0, motion.max_acceleration + 1.0, 0.0));
     klipper.run_gcode("G91\nG4 P500\nM400");
     AccelerometerStream samples(klipper, accelerometer);
+    require_quiet_standstill(klipper, samples, acceleration_per_hertz);
     const MotionState before = query_motion(klipper);
     send_motion(klipper, motion, on_progress);
     const MotionState after = query_motion(klipper);
     require_undisturbed(before, after, motion.duration_seconds);
     samples.wait_until_received(after.print_time);
-    return samples.take_recording(after.print_time - motion.duration_seconds, after.print_time);
+    const AccelerometerRecording recording =
+        samples.take_recording(after.print_time - motion.duration_seconds, after.print_time);
+    require_complete(recording, samples.losses());
+    return recording;
 }
 
 void try_to_restore(const KlipperClient& klipper, const std::string& restore_script,
@@ -132,7 +148,6 @@ ResonanceTesterConfig read_tester_config(const nlohmann::json& settings) {
     return {
         .sweep = {.start_frequency_hz = tester.at("min_freq").get<double>(),
                   .end_frequency_hz = tester.at("max_freq").get<double>(),
-                  .hertz_per_second = tester.at("hz_per_sec").get<double>(),
                   .acceleration_per_hertz = tester.at("accel_per_hz").get<double>(),
                   .sweeping_acceleration = tester.value("sweeping_accel", 0.0),
                   .sweeping_period_seconds = tester.value("sweeping_period", 0.0)},
@@ -181,9 +196,9 @@ AccelerometerRecording run_resonance_test(
         is_x ? std::array{1.0, 0.0, 0.0} : std::array{0.0, 1.0, 0.0};
     KlipperClient motion_client = klipper.connect_again();
     const MotionState before = query_motion(motion_client);
+    const VibrationSweep sweep = chosen_sweep(printer.tester.sweep, settings);
     const GcodeMotion motion =
-        translate_to_gcode(plan_vibration_sweep(chosen_sweep(printer.tester.sweep, settings)),
-                           direction, before.max_acceleration);
+        translate_to_gcode(plan_vibration_sweep(sweep), direction, before.max_acceleration);
     const InputShapingCommands shaping =
         printer.has_input_shaper ? query_input_shaping(klipper) : InputShapingCommands{};
     const std::string restore_script = fmt::format(
@@ -194,9 +209,10 @@ AccelerometerRecording run_resonance_test(
     try {
         motion_client.run_gcode(travel_script(printer.tester, before));
         motion_client.run_gcode(shaping.turn_off);
-        AccelerometerRecording recording = move_and_record(
-            motion_client, motion,
-            is_x ? printer.tester.accelerometer_x : printer.tester.accelerometer_y, on_progress);
+        AccelerometerRecording recording =
+            move_and_record(motion_client, motion,
+                            is_x ? printer.tester.accelerometer_x : printer.tester.accelerometer_y,
+                            sweep.acceleration_per_hertz, on_progress);
         motion_client.run_gcode(restore_script);
         return recording;
     } catch (const std::exception&) {

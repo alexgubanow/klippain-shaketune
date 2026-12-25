@@ -16,6 +16,7 @@ struct ShaperAnalysisSettings {
     double square_corner_velocity = 5.0;
     std::optional<double> max_smoothing;
     double max_frequency_hz = 200.0;
+    std::size_t steps_per_window = kWindowStepsPerWindow;
 };
 
 struct ShaperReport {

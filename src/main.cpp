@@ -97,6 +97,11 @@ void add_analyze_command(CLI::App& app, AnalyzeArguments& arguments) {
                     "Highest frequency shown [Hz]")
         ->check(CLI::PositiveNumber)
         ->capture_default_str();
+    command
+        .add_option("--window-steps", arguments.analysis.steps_per_window,
+                    "Steps that a window of the spectrum takes to pass, Klipper uses 2")
+        ->check(CLI::Range(2, 64))
+        ->capture_default_str();
     add_theme_option(command, arguments.theme);
     command.callback([&arguments] { analyze(arguments); });
 }
@@ -123,7 +128,9 @@ void add_measure_command(CLI::App& app, MeasureArguments& arguments) {
     command
         .add_option("--freq-end", calibration.test.end_frequency_hz, "Last frequency tested [Hz]")
         ->check(CLI::PositiveNumber);
-    command.add_option("--hz-per-sec", calibration.test.hertz_per_second, "Speed of the sweep")
+    command
+        .add_option("--hz-per-sec", calibration.test.hertz_per_second,
+                    "Speed of the sweep, default: 8")
         ->check(CLI::PositiveNumber);
     command
         .add_option("--accel-per-hz", calibration.test.acceleration_per_hertz,

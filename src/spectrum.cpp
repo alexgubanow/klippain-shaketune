@@ -63,12 +63,13 @@ void normalize_density(std::vector<double>& density, const std::vector<double>& 
 
 }
 
-Spectrum compute_welch_spectrum(const AccelerometerRecording& recording) {
+Spectrum compute_welch_spectrum(const AccelerometerRecording& recording,
+                                std::size_t steps_per_window) {
     const std::size_t sample_count = recording.time_seconds.size();
     const double rate = sampling_rate(recording);
     const std::size_t size = segment_size(rate, sample_count);
-    const std::size_t step = size / 2;
-    const std::size_t segment_count = (sample_count - step) / step;
+    const std::size_t step = size / steps_per_window;
+    const std::size_t segment_count = (sample_count - size) / step + 1;
     const std::size_t bin_count = size / 2 + 1;
     const std::vector<double> window = kaiser_window(size);
     const double window_energy =
@@ -84,7 +85,7 @@ Spectrum compute_welch_spectrum(const AccelerometerRecording& recording) {
     }
     for (std::size_t segment = 0; segment < segment_count; ++segment) {
         spectrum.spectrogram.segment_time_seconds.push_back(
-            static_cast<double>((segment + 1) * step) / rate);
+            static_cast<double>(segment * step + size / 2) / rate);
     }
 
     std::vector<double> windowed(size);

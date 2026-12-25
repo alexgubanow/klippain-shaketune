@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "measurement_quality.hpp"
 #include "recording.hpp"
 #include "shaper_report.hpp"
 #include "spectrum.hpp"
@@ -30,12 +31,13 @@ double round_like_klipper_csv(double value) {
     return std::round(value * 1e6) / 1e6;
 }
 
-shaketune::AccelerometerRecording sweep_over_two_resonances() {
+shaketune::AccelerometerRecording sweep_over_two_resonances(double hertz_per_second = 6.0) {
     shaketune::AccelerometerRecording recording;
-    for (int sample = 0; sample < 32000; ++sample) {
+    for (int sample = 0; sample < 192000.0 / hertz_per_second; ++sample) {
         const double time = sample / kSamplingRate;
-        const double frequency = 5.0 + 6.0 * time;
-        const double phase = 2.0 * std::numbers::pi * (5.0 * time + 3.0 * time * time);
+        const double frequency = 5.0 + hertz_per_second * time;
+        const double phase =
+            2.0 * std::numbers::pi * (5.0 * time + hertz_per_second / 2.0 * time * time);
         const double gain =
             resonance_gain(frequency, 52.0, 0.06) + 0.4 * resonance_gain(frequency, 88.0, 0.05);
         const double x = 75.0 * frequency * std::sin(phase) * gain;
@@ -92,7 +94,7 @@ constexpr std::array<KlipperResult, 5> kResultsOfKlipperF80637c{
 
 TEST_CASE("the shaper analysis gives the results of Klipper and Shake&Tune 6.0.0") {
     const shaketune::ShaperReport report =
-        shaketune::analyze_shaper(sweep_over_two_resonances(), {});
+        shaketune::analyze_shaper(sweep_over_two_resonances(), {.steps_per_window = 2});
     CHECK(is_near(report.resonance.frequency_hz, 51.6, 0.05));
     REQUIRE(report.resonance.damping_ratio);
     CHECK(is_near(*report.resonance.damping_ratio, 0.048, 0.0005));
@@ -156,4 +158,47 @@ TEST_CASE("recordings that cannot be analysed are refused") {
     CHECK_THROWS_AS(shaketune::analyze_shaper(load_csv_text(kCsvHeader + "1,0,0,0\n2,0,0,0\n"), {}),
                     std::runtime_error);
     CHECK_THROWS_AS(shaketune::analyze_shaper(motionless_recording(), {}), std::runtime_error);
+}
+
+TEST_CASE("a fast sweep finds the same shapers as a slow one") {
+    const shaketune::ShaperReport slow =
+        shaketune::analyze_shaper(sweep_over_two_resonances(2.0), {});
+    const shaketune::ShaperReport fast =
+        shaketune::analyze_shaper(sweep_over_two_resonances(12.0), {});
+    CHECK(is_near(fast.resonance.frequency_hz, slow.resonance.frequency_hz, 0.1));
+    for (std::size_t index = 0; index < slow.recommendation.fits.size(); ++index) {
+        CAPTURE(index);
+        CHECK(is_near(fast.recommendation.fits[index].frequency_hz,
+                      slow.recommendation.fits[index].frequency_hz, 0.41));
+    }
+}
+
+TEST_CASE("noise is measured at standstill") {
+    shaketune::AccelerometerRecording standstill;
+    for (int sample = 0; sample < 3200; ++sample) {
+        const double noise = sample % 2 == 0 ? 300.0 : -300.0;
+        standstill.time_seconds.push_back(sample / 3200.0);
+        standstill.acceleration_xyz[0].push_back(noise);
+        standstill.acceleration_xyz[1].push_back(noise);
+        standstill.acceleration_xyz[2].push_back(9800.0 + noise);
+    }
+    CHECK(shaketune::noise_level(standstill) == doctest::Approx(300.0));
+    CHECK_NOTHROW(shaketune::require_low_noise(standstill, 60.0));
+    CHECK_THROWS_AS(shaketune::require_low_noise(standstill, 7.0), std::runtime_error);
+    CHECK_THROWS_AS(shaketune::require_low_noise({}, 60.0), std::runtime_error);
+}
+
+TEST_CASE("lost samples are noticed") {
+    shaketune::AccelerometerRecording recording;
+    for (int sample = 0; sample < 10000; ++sample) {
+        if (sample < 5000 || sample >= 5040) {
+            recording.time_seconds.push_back(sample / 3200.0);
+        }
+    }
+    CHECK(shaketune::count_gap_samples(recording) == 40);
+    CHECK_NOTHROW(shaketune::require_complete(recording, {}));
+    CHECK_THROWS_AS(shaketune::require_complete(recording, {.rejected_samples = 60}),
+                    std::runtime_error);
+    CHECK_THROWS_AS(shaketune::require_complete(recording, {.sensor_overflows = 1}),
+                    std::runtime_error);
 }

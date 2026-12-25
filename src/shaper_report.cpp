@@ -76,7 +76,7 @@ nlohmann::ordered_json to_json(const ShaperReport& report) {
 ShaperReport analyze_shaper(const AccelerometerRecording& recording,
                             const ShaperAnalysisSettings& settings) {
     ShaperReport report;
-    report.spectrum = compute_welch_spectrum(recording);
+    report.spectrum = compute_welch_spectrum(recording, settings.steps_per_window);
     report.spectrum.normalize_to_frequencies();
     report.resonance = find_resonance_by_half_power_bandwidth(report.spectrum.density_sum,
                                                               report.spectrum.frequency_hz);

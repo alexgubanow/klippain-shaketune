@@ -59,7 +59,13 @@ AccelerometerRecording AccelerometerStream::take_recording(double start_print_ti
     return recording;
 }
 
+SampleLosses AccelerometerStream::losses() const {
+    return losses_;
+}
+
 void AccelerometerStream::store(const nlohmann::json& batch) {
+    losses_ = {.rejected_samples = batch.value("errors", losses_.rejected_samples),
+               .sensor_overflows = batch.value("overflows", losses_.sensor_overflows)};
     for (const nlohmann::json& sample : batch.at("data")) {
         received_.time_seconds.push_back(sample.at(0).get<double>());
         for (std::size_t axis = 0; axis < 3; ++axis) {
