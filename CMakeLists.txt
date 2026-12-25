@@ -14,7 +14,7 @@ option(SHAKETUNE_STATIC "Link everything statically, so that the binary runs on 
 include(FetchContent)
 FetchContent_Declare(fmt
   GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-  GIT_TAG 208219daff58f2a7438f6931cc2ddc358acf33ef # 12.2.1
+  GIT_TAG 12.2.1
   SYSTEM)
 FetchContent_Declare(json
   URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
@@ -22,17 +22,17 @@ FetchContent_Declare(json
   SYSTEM)
 FetchContent_Declare(cli11
   GIT_REPOSITORY https://github.com/CLIUtils/CLI11.git
-  GIT_TAG cbd58a3696887b34c70949aef21a71735a0c2ad5 # 2.7.2
+  GIT_TAG v2.7.2
   SYSTEM)
-FetchContent_Declare(pocketfft # The FFT of NumPy, and so of Klipper's own calibration
+FetchContent_Declare(pocketfft
   GIT_REPOSITORY https://github.com/mreineck/pocketfft.git
-  GIT_TAG 2b80f5e8f323e5c5f5aa8f4f579265d9c364728d # branch cpp, 2026-12-01
+  GIT_TAG 2b80f5e8f323e5c5f5aa8f4f579265d9c364728d
   SYSTEM)
 set(CPLOTPLOT_BUILD_TESTS OFF)
 set(CPLOTPLOT_BUILD_EXAMPLES OFF)
 FetchContent_Declare(cplotplot
   GIT_REPOSITORY https://github.com/alexgubanow/CPlotPlot.git
-  GIT_TAG 465ffca928030c1b3fab5ab5d4dc13321a42ef71 # inferno-colormap: upstream a8de0e1 + Inferno
+  GIT_TAG 465ffca928030c1b3fab5ab5d4dc13321a42ef71
   SYSTEM)
 FetchContent_MakeAvailable(fmt json cli11 pocketfft cplotplot)
 add_library(pocketfft_headers INTERFACE)
@@ -40,12 +40,22 @@ target_include_directories(pocketfft_headers SYSTEM INTERFACE ${pocketfft_SOURCE
 target_compile_definitions(pocketfft_headers INTERFACE POCKETFFT_NO_MULTITHREADING)
 
 add_library(shaketune_core STATIC
-  src/capture.cpp src/graph.cpp src/json.cpp src/peaks.cpp src/shaper.cpp src/spectrum.cpp)
+  src/file_descriptor.cpp
+  src/finished_file_watcher.cpp
+  src/klipper_client.cpp
+  src/peaks.cpp
+  src/recording.cpp
+  src/resonance_test.cpp
+  src/shaper.cpp
+  src/shaper_graph.cpp
+  src/shaper_report.cpp
+  src/spectrum.cpp)
 target_include_directories(shaketune_core PUBLIC src)
-target_link_libraries(shaketune_core PRIVATE
-  fmt::fmt-header-only nlohmann_json::nlohmann_json pocketfft_headers CPlotPlot::cplotplot)
+target_link_libraries(shaketune_core
+  PUBLIC nlohmann_json::nlohmann_json
+  PRIVATE fmt::fmt-header-only pocketfft_headers CPlotPlot::cplotplot)
 target_compile_options(shaketune_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow
-  -ffp-contract=off) # same results on x86-64 and aarch64
+  -ffp-contract=off)
 
 add_executable(shaketune src/main.cpp)
 target_link_libraries(shaketune PRIVATE shaketune_core fmt::fmt-header-only CLI11::CLI11)
@@ -58,15 +68,16 @@ include(CTest)
 if(BUILD_TESTING)
   FetchContent_Declare(doctest
     GIT_REPOSITORY https://github.com/doctest/doctest.git
-    GIT_TAG 2d0a9359a60c51affe2a9bebb1be1dca47868151 # 2.5.3
+    GIT_TAG v2.5.3
     SYSTEM)
   FetchContent_MakeAvailable(doctest)
-  add_executable(core_test tests/core_test.cpp)
-  target_link_libraries(core_test PRIVATE shaketune_core nlohmann_json::nlohmann_json doctest::doctest)
+  add_executable(core_test tests/shaper_test.cpp tests/klipper_test.cpp)
+  target_link_libraries(core_test PRIVATE shaketune_core doctest::doctest)
   if(SHAKETUNE_STATIC)
     target_link_options(core_test PRIVATE -static)
   endif()
   add_test(NAME core COMMAND core_test)
-  add_test(NAME banned_calls COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
-    -P ${PROJECT_SOURCE_DIR}/cmake/BannedCalls.cmake)
+  find_program(CLANG_FORMAT clang-format)
+  add_test(NAME coding_rules COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
+    -DCLANG_FORMAT=$<$<BOOL:${CLANG_FORMAT}>:${CLANG_FORMAT}> -P ${PROJECT_SOURCE_DIR}/cmake/CodingRules.cmake)
 endif()

@@ -1,7 +1,3 @@
-// Shake&Tune: 3D printer analysis tools
-// Licensed under the GNU General Public License v3.0 (GPL-3.0)
-// Ported from Shake&Tune, Copyright (C) 2024 Félix Boisselier <felix@fboisselier.fr>
-
 #include "peaks.hpp"
 
 #include <algorithm>
@@ -10,49 +6,91 @@
 #include <numeric>
 
 namespace shaketune {
+namespace {
 
-Resonance find_resonance(std::span<const double> psd, std::span<const double> frequency) {
-    const auto top = static_cast<std::size_t>(std::ranges::max_element(psd) - psd.begin());
-    const double half = psd[top] / std::numbers::sqrt2;
-    Resonance result{frequency[top], std::nullopt};
+constexpr std::size_t kSmoothingWindow = 5;
+constexpr std::size_t kPeakVicinity = 3;
 
-    std::size_t below = top;
-    while (below > 0 && psd[below] > half) --below;
-    std::size_t above = top;
-    while (above + 1 < psd.size() && psd[above] > half) ++above;
-    if (psd[below] > half || psd[above] > half || below == above) return result;
+std::size_t index_of_maximum(std::span<const double> values) {
+    return static_cast<std::size_t>(
+        std::distance(values.begin(), std::ranges::max_element(values)));
+}
 
-    const auto crossing = [&](std::size_t i) {
-        return frequency[i] + (half - psd[i]) * (frequency[i + 1] - frequency[i]) / (psd[i + 1] - psd[i]);
-    };
-    const double width = (crossing(above - 1) - crossing(below)) / result.frequency;
-    const double w2 = width * width;
-    const double inner = 1.0 / (4.0 + 4.0 * w2 - w2 * w2);
-    if (inner < 0.0) return result;
-    const double squared = 0.5 - std::sqrt(inner);
-    if (squared >= 0.0) result.damping_ratio = std::sqrt(squared);
+double window_mean(std::span<const double> curve, std::size_t first) {
+    const std::span<const double> window = curve.subspan(first, kSmoothingWindow);
+    return std::accumulate(window.begin(), window.end(), 0.0) /
+           static_cast<double>(kSmoothingWindow);
+}
+
+std::vector<double> smoothed(std::span<const double> curve) {
+    std::vector<double> result(kSmoothingWindow / 2, window_mean(curve, 0));
+    for (std::size_t first = 0; first + kSmoothingWindow <= curve.size(); ++first) {
+        result.push_back(window_mean(curve, first));
+    }
     return result;
 }
 
-std::vector<std::size_t> detect_peaks(std::span<const double> data, double threshold, std::size_t window,
-                                      std::size_t vicinity) {
-    if (data.size() < window) return {};
-    const auto mean = [&](std::size_t first) {
-        const auto part = data.subspan(first, window);
-        return std::accumulate(part.begin(), part.end(), 0.0) / static_cast<double>(window);
-    };
-    std::vector<double> smooth(window / 2, mean(0));
-    for (std::size_t i = 0; i + window <= data.size(); ++i) smooth.push_back(mean(i));
+double interpolated_crossing(std::span<const double> density, std::span<const double> frequency_hz,
+                             std::size_t left, double level) {
+    const double share = (level - density[left]) / (density[left + 1] - density[left]);
+    return frequency_hz[left] + share * (frequency_hz[left + 1] - frequency_hz[left]);
+}
 
+std::optional<double> damping_ratio_from_bandwidth(double relative_bandwidth) {
+    const double squared = relative_bandwidth * relative_bandwidth;
+    const double inner = 1.0 / (4.0 + 4.0 * squared - squared * squared);
+    if (inner < 0.0 || std::sqrt(inner) > 0.5) {
+        return std::nullopt;
+    }
+    return std::sqrt(0.5 - std::sqrt(inner));
+}
+
+}
+
+Resonance find_resonance_by_half_power_bandwidth(std::span<const double> density,
+                                                 std::span<const double> frequency_hz) {
+    const std::size_t top = index_of_maximum(density);
+    const double half_power = density[top] / std::numbers::sqrt2;
+    Resonance resonance{.frequency_hz = frequency_hz[top], .damping_ratio = std::nullopt};
+
+    std::size_t below = top;
+    while (below > 0 && density[below] > half_power) {
+        --below;
+    }
+    std::size_t above = top;
+    while (above + 1 < density.size() && density[above] > half_power) {
+        ++above;
+    }
+    const bool drops_on_both_sides =
+        density[below] <= half_power && density[above] <= half_power && below < above;
+    if (!drops_on_both_sides) {
+        return resonance;
+    }
+
+    const double bandwidth_hz =
+        interpolated_crossing(density, frequency_hz, above - 1, half_power) -
+        interpolated_crossing(density, frequency_hz, below, half_power);
+    resonance.damping_ratio = damping_ratio_from_bandwidth(bandwidth_hz / resonance.frequency_hz);
+    return resonance;
+}
+
+std::vector<std::size_t> find_peak_indices(std::span<const double> curve, double threshold) {
+    if (curve.size() < kSmoothingWindow) {
+        return {};
+    }
+    const std::vector<double> smooth = smoothed(curve);
     std::vector<std::size_t> peaks;
     for (std::size_t i = 1; i + 1 < smooth.size(); ++i) {
-        if (!(smooth[i - 1] < smooth[i] && smooth[i] > smooth[i + 1] && smooth[i] > threshold)) continue;
-        // Back to the unsmoothed curve
-        const std::size_t first = i > vicinity ? i - vicinity : 0;
-        const auto near = data.subspan(first, std::min(data.size(), i + vicinity + 1) - first);
-        peaks.push_back(first + static_cast<std::size_t>(std::ranges::max_element(near) - near.begin()));
+        const bool is_peak =
+            smooth[i - 1] < smooth[i] && smooth[i] > smooth[i + 1] && smooth[i] > threshold;
+        if (!is_peak) {
+            continue;
+        }
+        const std::size_t first = i > kPeakVicinity ? i - kPeakVicinity : 0;
+        const std::size_t last = std::min(curve.size(), i + kPeakVicinity + 1);
+        peaks.push_back(first + index_of_maximum(curve.subspan(first, last - first)));
     }
     return peaks;
 }
 
-}  // namespace shaketune
+}
