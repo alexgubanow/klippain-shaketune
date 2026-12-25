@@ -1,0 +1,10 @@
+# Cross build for 64-bit ARM hosts (BTT CB1 / CB2, Raspberry Pi).
+# apt install g++-aarch64-linux-gnu, and qemu-user-static to run the tests
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+find_program(QEMU_AARCH64 qemu-aarch64-static)
+if(QEMU_AARCH64)
+  set(CMAKE_CROSSCOMPILING_EMULATOR ${QEMU_AARCH64})
+endif()
