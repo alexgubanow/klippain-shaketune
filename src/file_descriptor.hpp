@@ -19,6 +19,7 @@ class ReadinessWaiter {
 public:
     explicit ReadinessWaiter(const FileDescriptor& watched);
     bool wait_until_readable(std::chrono::milliseconds timeout) const;
+    void wait_until_readable() const;
 
 private:
     FileDescriptor epoll_;

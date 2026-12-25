@@ -7,8 +7,8 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <functional>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "file_descriptor.hpp"
+#include "gcode_motion.hpp"
 #include "klipper_client.hpp"
+#include "macro_service.hpp"
 #include "resonance_test.hpp"
 
 namespace {
@@ -38,13 +40,24 @@ public:
         server_ = std::jthread([this] { serve(); });
     }
 
+    ~FakeKlipper() {
+        ::shutdown(listener_.get(), SHUT_RDWR);
+    }
+
     static std::filesystem::path socket_file() {
         return std::filesystem::temp_directory_path() / "shaketune_test_klippy.sock";
     }
 
 private:
     void serve() {
-        const shaketune::FileDescriptor connection(::accept(listener_.get(), nullptr, nullptr));
+        int descriptor = -1;
+        while ((descriptor = ::accept(listener_.get(), nullptr, nullptr)) >= 0) {
+            connections_.emplace_back(
+                [this, descriptor] { serve_connection(shaketune::FileDescriptor(descriptor)); });
+        }
+    }
+
+    void serve_connection(const shaketune::FileDescriptor& connection) {
         std::string received;
         std::array<char, 4096> chunk;
         ssize_t count = 0;
@@ -55,7 +68,7 @@ private:
                 continue;
             }
             const std::vector<nlohmann::json> answers =
-                answer_(nlohmann::json::parse(received.substr(0, end)));
+                answer_one_by_one(nlohmann::json::parse(received.substr(0, end)));
             received.erase(0, end + 1);
             if (answers.empty()) {
                 return;
@@ -64,6 +77,11 @@ private:
                 send_in_two_parts(connection, answer.dump() + '\x03');
             }
         }
+    }
+
+    std::vector<nlohmann::json> answer_one_by_one(const nlohmann::json& request) {
+        const std::scoped_lock lock(answering_);
+        return answer_(request);
     }
 
     static void send_in_two_parts(const shaketune::FileDescriptor& connection,
@@ -76,6 +94,8 @@ private:
 
     std::function<std::vector<nlohmann::json>(const nlohmann::json&)> answer_;
     shaketune::FileDescriptor listener_;
+    std::mutex answering_;
+    std::vector<std::jthread> connections_;
     std::jthread server_;
 };
 
@@ -83,22 +103,43 @@ nlohmann::json success(const nlohmann::json& request, const nlohmann::json& resu
     return {{"id", request["id"]}, {"result", result}};
 }
 
+nlohmann::json tester_section() {
+    return {{"min_freq", 5.0},
+            {"max_freq", 135.0},
+            {"hz_per_sec", 1.0},
+            {"accel_per_hz", 60.0},
+            {"move_speed", 50.0},
+            {"accel_chip", "adxl345"},
+            {"accel_chip_y", "adxl345 bed"},
+            {"probe_points", {{150.0, 150.0, 20.0}}}};
+}
+
 nlohmann::json console_line(std::string_view text) {
-    return {{"console_output", true}, {"params", {{"response", text}}}};
+    return {{"subscription", 1}, {"params", {{"response", text}}}};
 }
 
 }
 
-TEST_CASE("the toolhead state is queried") {
-    const FakeKlipper server([](const nlohmann::json& request) {
+TEST_CASE("the printer state is queried") {
+    std::string print_state = "paused";
+    const FakeKlipper server([&print_state](const nlohmann::json& request) {
         return std::vector<nlohmann::json>{success(
-            request, {{"status",
-                       {{"toolhead", {{"homed_axes", "xyz"}, {"square_corner_velocity", 7.5}}}}}})};
+            request,
+            {{"status",
+              {{"toolhead", {{"homed_axes", "xyz"}, {"square_corner_velocity", 7.5}}},
+               {"print_stats", {{"state", print_state}}},
+               {"configfile", {{"settings", {{"resonance_tester", tester_section()}}}}}}}})};
     });
     shaketune::KlipperClient klipper(FakeKlipper::socket_file());
-    const shaketune::ToolheadState toolhead = shaketune::query_toolhead(klipper);
-    CHECK(toolhead.homed_axes == "xyz");
-    CHECK(toolhead.square_corner_velocity == 7.5);
+    const shaketune::PrinterState paused = shaketune::query_printer(klipper);
+    CHECK(paused.homed_axes == "xyz");
+    CHECK(paused.square_corner_velocity == 7.5);
+    CHECK(paused.has_unfinished_print);
+    CHECK(paused.tester.accelerometer_y == "adxl345 bed");
+    CHECK(paused.tester.accelerometer_x == "adxl345");
+    CHECK(paused.tester.sweep.end_frequency_hz == 135.0);
+    print_state = "complete";
+    CHECK_FALSE(shaketune::query_printer(klipper).has_unfinished_print);
 }
 
 TEST_CASE("errors of Klipper are passed on") {
@@ -130,7 +171,7 @@ TEST_CASE("a lost connection is an error") {
 
 TEST_CASE("a silent Klipper is given up on") {
     const FakeKlipper server([](const nlohmann::json&) {
-        return std::vector<nlohmann::json>{console_line("still here")};
+        return std::vector<nlohmann::json>{{{"id", 999}, {"result", nlohmann::json::object()}}};
     });
     shaketune::KlipperClient klipper(FakeKlipper::socket_file());
     klipper.set_silence_limit(std::chrono::milliseconds(50));
@@ -142,44 +183,120 @@ TEST_CASE("a missing Klipper is an error") {
     CHECK_THROWS_AS(shaketune::KlipperClient{FakeKlipper::socket_file()}, std::system_error);
 }
 
-TEST_CASE("a resonance test returns the recording once it is written") {
-    const std::filesystem::path recording_file = "/tmp/raw_data_x_shaketune_unit_test.csv";
-    std::jthread slow_writer;
-    std::string script;
-    std::vector<std::string> progress;
-    {
-        const FakeKlipper server([&](const nlohmann::json& request) {
-            if (request["method"] != "gcode/script") {
-                return std::vector<nlohmann::json>{success(request, nlohmann::json::object())};
-            }
-            script = request["params"]["script"];
-            slow_writer = std::jthread([&recording_file] {
-                std::ofstream output(recording_file);
-                output << "first half, ";
-                output.flush();
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                output << "second half";
-            });
+TEST_CASE("a resonance test shakes with G-code and keeps the samples itself") {
+    const shaketune::PrinterState printer{.homed_axes = "xyz",
+                                          .has_input_shaper = true,
+                                          .tester = {.sweep = {.start_frequency_hz = 5.0,
+                                                               .end_frequency_hz = 6.0,
+                                                               .hertz_per_second = 1.0,
+                                                               .acceleration_per_hertz = 60.0},
+                                                     .position_xyz = {150.0, 150.0, 20.0},
+                                                     .travel_speed = 50.0,
+                                                     .accelerometer_x = "lis3dh",
+                                                     .accelerometer_y = "adxl345 bed"}};
+    const double planned_seconds =
+        shaketune::translate_to_gcode(shaketune::plan_vibration_sweep(printer.tester.sweep),
+                                      {0.0, 1.0, 0.0}, 3000.0)
+            .duration_seconds;
+    int stall_count_after_motion = 0;
+    double print_time = 100.0;
+    int stall_count = 0;
+    std::vector<std::string> scripts;
+    const FakeKlipper server([&](const nlohmann::json& request) {
+        const std::string method = request["method"];
+        const nlohmann::json done = success(request, nlohmann::json::object());
+        if (method == "objects/query") {
             return std::vector<nlohmann::json>{
-                console_line("// Testing frequency 5 Hz"),
-                console_line("// Writing raw accelerometer data to " + recording_file.string() +
-                             " file"),
-                success(request, nlohmann::json::object())};
-        });
-        shaketune::KlipperClient klipper(FakeKlipper::socket_file());
-        const shaketune::ResonanceTestSettings settings{.axis = "x",
-                                                        .recording_name = "unit_test",
-                                                        .start_frequency_hz = {},
-                                                        .end_frequency_hz = 60.5,
-                                                        .hertz_per_second = {},
-                                                        .acceleration_per_hertz = {}};
-        const std::filesystem::path announced = shaketune::run_resonance_test(
-            klipper, settings, [&progress](std::string_view line) { progress.emplace_back(line); });
-        CHECK(announced == recording_file);
-        CHECK(std::filesystem::file_size(recording_file) ==
-              std::string_view("first half, second half").size());
+                success(request, {{"status",
+                                   {{"toolhead",
+                                     {{"max_velocity", 300.0},
+                                      {"max_accel", 3000.0},
+                                      {"minimum_cruise_ratio", 0.5},
+                                      {"print_time", print_time},
+                                      {"stalls", stall_count}}},
+                                    {"gcode_move",
+                                     {{"position", {10.0, 10.0, 5.1, 0.0}},
+                                      {"gcode_position", {10.0, 10.0, 5.0, 0.0}}}}}}})};
+        }
+        if (method == "adxl345/dump_adxl345") {
+            CHECK(request["params"]["sensor"] == "bed");
+            return std::vector<nlohmann::json>{
+                done,
+                {{"subscription", 1},
+                 {"params", {{"data", {{99.0, 1, 1, 1}, {100.5, 2, 3, 4}, {101.0, 5, 6, 7}}}}}},
+                {{"subscription", 1}, {"params", {{"data", {{102.0, 1, 1, 1}}}}}}};
+        }
+        if (method != "gcode/script") {
+            return std::vector<nlohmann::json>{done};
+        }
+        scripts.push_back(request["params"]["script"]);
+        if (scripts.back() == "M400") {
+            print_time = 100.2 + planned_seconds;
+            stall_count = stall_count_after_motion;
+        }
+        if (scripts.back() == "SET_INPUT_SHAPER") {
+            return std::vector<nlohmann::json>{
+                console_line("// shaper_type_x:mzv shaper_freq_x:58.200 damping_ratio_x:0.100000"),
+                done};
+        }
+        return std::vector<nlohmann::json>{done};
+    });
+    const shaketune::KlipperClient klipper(FakeKlipper::socket_file());
+
+    SUBCASE("undisturbed") {
+        const shaketune::AccelerometerRecording recording =
+            shaketune::run_resonance_test(klipper, printer, 'y', {}, [](std::string_view) {});
+        CHECK(recording.time_seconds == std::vector<double>{100.5, 101.0});
+        CHECK(recording.acceleration_xyz[2] == std::vector<double>{4.0, 7.0});
+        CHECK(scripts[1].find("G1 X150.000000 Y150.000000 Z19.900000 F3000.000") !=
+              std::string::npos);
+        CHECK(scripts[2] == "SET_INPUT_SHAPER SHAPER_FREQ_X=0");
+        CHECK(scripts[5].find("G1 Y") != std::string::npos);
+        CHECK(scripts[5].find('X') == std::string::npos);
     }
-    CHECK(script == "TEST_RESONANCES AXIS=x OUTPUT=raw_data NAME=unit_test FREQ_END=60.5");
-    CHECK(progress.size() == 2);
-    std::filesystem::remove(recording_file);
+    SUBCASE("Klipper ran out of moves") {
+        stall_count_after_motion = 1;
+        CHECK_THROWS_AS(
+            shaketune::run_resonance_test(klipper, printer, 'y', {}, [](std::string_view) {}),
+            std::runtime_error);
+    }
+    CHECK(scripts.back() ==
+          "SET_VELOCITY_LIMIT VELOCITY=300.000 ACCEL=3000.000 MINIMUM_CRUISE_RATIO=0.500\n"
+          "RESTORE_GCODE_STATE NAME=SHAKETUNE\n"
+          "SET_INPUT_SHAPER SHAPER_TYPE_X=mzv SHAPER_FREQ_X=58.200 DAMPING_RATIO_X=0.100000");
+}
+
+TEST_CASE("macro calls are kept until they are asked for") {
+    const FakeKlipper server([](const nlohmann::json& request) {
+        return std::vector<nlohmann::json>{
+            {{"remote_method", "tune"}, {"params", {{"parameters", {{"AXIS", "X"}}}}}},
+            success(request, nlohmann::json::object())};
+    });
+    shaketune::KlipperClient klipper(FakeKlipper::socket_file());
+    klipper.register_remote_method("tune");
+    const shaketune::RemoteCall call = klipper.wait_for_remote_call();
+    CHECK(call.method == "tune");
+    CHECK(call.parameters["parameters"]["AXIS"] == "X");
+}
+
+TEST_CASE("macro parameters become shaper settings") {
+    const shaketune::MacroServiceSettings service{.klipper_socket = {},
+                                                  .shaper_output_directory = "results"};
+    const shaketune::ShaperCalibrationSettings defaults =
+        shaketune::shaper_settings_from_macro(nlohmann::json::object(), service);
+    CHECK(defaults.axes == "xy");
+    CHECK(defaults.output_directory == "results");
+    CHECK_FALSE(defaults.test.hertz_per_second);
+
+    const shaketune::ShaperCalibrationSettings chosen = shaketune::shaper_settings_from_macro(
+        {{"AXIS", "X"}, {"HZ_PER_SEC", "2"}, {"FREQ_END", ""}, {"SCV", "7.5"}}, service);
+    CHECK(chosen.axes == "x");
+    CHECK(chosen.test.hertz_per_second == 2.0);
+    CHECK_FALSE(chosen.test.end_frequency_hz);
+    CHECK(chosen.square_corner_velocity == 7.5);
+
+    CHECK_THROWS_WITH_AS(shaketune::shaper_settings_from_macro({{"AXIS", "z"}}, service),
+                         "AXIS must be x, y or all, not z", std::runtime_error);
+    CHECK_THROWS_WITH_AS(shaketune::shaper_settings_from_macro({{"SCV", "fast"}}, service),
+                         "SCV must be a positive number, not fast", std::runtime_error);
 }

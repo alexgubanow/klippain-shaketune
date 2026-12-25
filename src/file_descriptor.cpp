@@ -36,6 +36,11 @@ ReadinessWaiter::ReadinessWaiter(const FileDescriptor& watched)
     }
 }
 
+void ReadinessWaiter::wait_until_readable() const {
+    while (!wait_until_readable(std::chrono::hours(1))) {
+    }
+}
+
 bool ReadinessWaiter::wait_until_readable(std::chrono::milliseconds timeout) const {
     const std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + timeout;

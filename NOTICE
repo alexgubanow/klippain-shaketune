@@ -6,4 +6,5 @@ Copyright (C) 2024 Félix Boisselier <felix@fboisselier.fr>
 
 Copyright (C) 2020-2026 Dmitry Butyugin <dmbutyugin@google.com>
     Klipper. src/spectrum.cpp and src/shaper.cpp are ported from
-    klippy/extras/shaper_calibrate.py and klippy/extras/shaper_defs.py.
+    klippy/extras/shaper_calibrate.py and klippy/extras/shaper_defs.py,
+    src/vibration_sweep.cpp from klippy/extras/resonance_tester.py.

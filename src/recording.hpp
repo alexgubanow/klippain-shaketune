@@ -12,4 +12,6 @@ struct AccelerometerRecording {
 
 AccelerometerRecording load_klipper_csv(const std::filesystem::path& file);
 
+void save_klipper_csv(const std::filesystem::path& file, const AccelerometerRecording& recording);
+
 }

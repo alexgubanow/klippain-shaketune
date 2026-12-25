@@ -40,16 +40,21 @@ target_include_directories(pocketfft_headers SYSTEM INTERFACE ${pocketfft_SOURCE
 target_compile_definitions(pocketfft_headers INTERFACE POCKETFFT_NO_MULTITHREADING)
 
 add_library(shaketune_core STATIC
+  src/accelerometer.cpp
   src/file_descriptor.cpp
-  src/finished_file_watcher.cpp
+  src/gcode_motion.cpp
+  src/input_shaping.cpp
   src/klipper_client.cpp
+  src/macro_service.cpp
   src/peaks.cpp
   src/recording.cpp
   src/resonance_test.cpp
   src/shaper.cpp
+  src/shaper_calibration.cpp
   src/shaper_graph.cpp
   src/shaper_report.cpp
-  src/spectrum.cpp)
+  src/spectrum.cpp
+  src/vibration_sweep.cpp)
 target_include_directories(shaketune_core PUBLIC src)
 target_link_libraries(shaketune_core
   PUBLIC nlohmann_json::nlohmann_json
@@ -71,7 +76,7 @@ if(BUILD_TESTING)
     GIT_TAG v2.5.3
     SYSTEM)
   FetchContent_MakeAvailable(doctest)
-  add_executable(core_test tests/shaper_test.cpp tests/klipper_test.cpp)
+  add_executable(core_test tests/shaper_test.cpp tests/klipper_test.cpp tests/motion_test.cpp)
   target_link_libraries(core_test PRIVATE shaketune_core doctest::doctest)
   if(SHAKETUNE_STATIC)
     target_link_options(core_test PRIVATE -static)

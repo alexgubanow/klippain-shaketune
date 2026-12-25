@@ -65,4 +65,19 @@ AccelerometerRecording load_klipper_csv(const std::filesystem::path& file) {
     return recording;
 }
 
+void save_klipper_csv(const std::filesystem::path& file, const AccelerometerRecording& recording) {
+    std::ofstream output(file, std::ios::binary);
+    output << kExpectedHeader << '\n';
+    for (std::size_t row = 0; row < recording.time_seconds.size(); ++row) {
+        output << fmt::format("{:.6f},{:.6f},{:.6f},{:.6f}\n", recording.time_seconds[row],
+                              recording.acceleration_xyz[0][row],
+                              recording.acceleration_xyz[1][row],
+                              recording.acceleration_xyz[2][row]);
+    }
+    output.close();
+    if (!output) {
+        throw std::runtime_error(fmt::format("cannot write {}", file.string()));
+    }
+}
+
 }

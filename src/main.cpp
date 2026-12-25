@@ -1,48 +1,34 @@
-#include <fmt/chrono.h>
 #include <fmt/format.h>
 
 #include <CLI/CLI.hpp>
-#include <chrono>
 #include <cstdlib>
-#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <map>
-#include <optional>
-#include <stdexcept>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include "klipper_client.hpp"
+#include "macro_service.hpp"
 #include "recording.hpp"
-#include "resonance_test.hpp"
+#include "shaper_calibration.hpp"
 #include "shaper_graph.hpp"
 #include "shaper_report.hpp"
 
 namespace {
 
-struct SharedArguments {
-    std::optional<double> square_corner_velocity;
-    std::optional<double> max_smoothing;
-    double max_frequency_hz = 200.0;
-    shaketune::GraphTheme theme = shaketune::GraphTheme::Dark;
-};
-
 struct AnalyzeArguments {
-    SharedArguments shared;
     std::filesystem::path recording_file;
     std::filesystem::path graph_file;
     std::filesystem::path json_file;
+    shaketune::GraphTheme theme = shaketune::GraphTheme::Dark;
+    shaketune::ShaperAnalysisSettings analysis;
 };
 
 struct MeasureArguments {
-    SharedArguments shared;
-    std::string axes = "xy";
     std::filesystem::path klipper_socket;
-    std::filesystem::path output_directory;
-    bool keep_recordings = false;
-    shaketune::ResonanceTestSettings test;
+    shaketune::ShaperCalibrationSettings calibration;
 };
 
 std::filesystem::path printer_data_directory() {
@@ -50,28 +36,17 @@ std::filesystem::path printer_data_directory() {
     return std::filesystem::path(home ? home : ".") / "printer_data";
 }
 
-std::string local_timestamp() {
-    const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm local{};
-    ::localtime_r(&now, &local);
-    return fmt::format("{:%Y%m%d_%H%M%S}", local);
+std::filesystem::path default_klipper_socket() {
+    return printer_data_directory() / "comms" / "klippy.sock";
 }
 
-shaketune::ShaperReport analyze_file(const std::filesystem::path& recording_file,
-                                     const SharedArguments& arguments,
-                                     double default_square_corner_velocity) {
-    const shaketune::ShaperAnalysisSettings settings{
-        .square_corner_velocity =
-            arguments.square_corner_velocity.value_or(default_square_corner_velocity),
-        .max_smoothing = arguments.max_smoothing,
-        .max_frequency_hz = arguments.max_frequency_hz};
-    return shaketune::analyze_shaper(shaketune::load_klipper_csv(recording_file), settings);
+std::filesystem::path default_shaper_output_directory() {
+    return printer_data_directory() / "config" / "ShakeTune_results" / "input_shaper";
 }
 
 void analyze(const AnalyzeArguments& arguments) {
-    constexpr double kKlipperDefaultSquareCornerVelocity = 5.0;
-    const shaketune::ShaperReport report = analyze_file(arguments.recording_file, arguments.shared,
-                                                        kKlipperDefaultSquareCornerVelocity);
+    const shaketune::ShaperReport report = shaketune::analyze_shaper(
+        shaketune::load_klipper_csv(arguments.recording_file), arguments.analysis);
     std::cout << shaketune::describe(report);
     if (!arguments.json_file.empty()) {
         shaketune::save_json(arguments.json_file, report);
@@ -80,55 +55,25 @@ void analyze(const AnalyzeArguments& arguments) {
         shaketune::save_shaper_graph(
             arguments.graph_file, report,
             fmt::format("Input shaper calibration: {}", arguments.recording_file.stem().string()),
-            arguments.shared.theme);
+            arguments.theme);
     }
 }
 
 void measure(const MeasureArguments& arguments) {
     shaketune::KlipperClient klipper(arguments.klipper_socket);
-    shaketune::require_printer_ready(klipper);
-    const shaketune::ToolheadState toolhead = shaketune::query_toolhead(klipper);
-    if (toolhead.homed_axes != "xyz") {
-        throw std::runtime_error("home the printer first");
-    }
-    std::filesystem::create_directories(arguments.output_directory);
-
-    for (const char axis_letter : arguments.axes) {
-        const std::string timestamp = local_timestamp();
-        shaketune::ResonanceTestSettings test = arguments.test;
-        test.axis = axis_letter;
-        test.recording_name = fmt::format("shaketune_{}", timestamp);
-        const std::filesystem::path recording_file = shaketune::run_resonance_test(
-            klipper, test, [](std::string_view line) { std::cout << line << std::endl; });
-
-        const shaketune::ShaperReport report =
-            analyze_file(recording_file, arguments.shared, toolhead.square_corner_velocity);
-        const std::filesystem::path graph_file =
-            arguments.output_directory /
-            fmt::format("inputshaper_{}_axis_{}.png", timestamp, axis_letter);
-        shaketune::save_shaper_graph(
-            graph_file, report,
-            fmt::format("Input shaper calibration: axis {}, {}", axis_letter, timestamp),
-            arguments.shared.theme);
-        if (!arguments.keep_recordings) {
-            std::filesystem::remove(recording_file);
-        }
-        std::cout << shaketune::describe(report) << graph_file.string() << std::endl;
-    }
+    const auto print_line = [](std::string_view line) {
+        std::cout << line << std::endl;
+    };
+    shaketune::calibrate_shapers(klipper, arguments.calibration, print_line, print_line);
 }
 
-void add_shared_options(CLI::App& command, SharedArguments& arguments) {
+void add_theme_option(CLI::App& command, shaketune::GraphTheme& theme) {
     const std::map<std::string, shaketune::GraphTheme> themes{
         {"dark", shaketune::GraphTheme::Dark}, {"light", shaketune::GraphTheme::Light}};
-    command.add_option("--scv", arguments.square_corner_velocity, "Square corner velocity [mm/s]")
-        ->check(CLI::PositiveNumber);
-    command.add_option("--max-smoothing", arguments.max_smoothing, "Largest smoothing allowed")
-        ->check(CLI::PositiveNumber);
-    command.add_option("--max-freq", arguments.max_frequency_hz, "Highest frequency shown [Hz]")
-        ->check(CLI::PositiveNumber)
-        ->capture_default_str();
-    command.add_option("--theme", arguments.theme, "Look of the graph: dark or light")
-        ->transform(CLI::CheckedTransformer(themes));
+    command.add_option("--theme", theme, "Look of the graph")
+        ->transform(CLI::CheckedTransformer(themes))
+        ->type_name("dark|light")
+        ->option_text("dark|light");
 }
 
 void add_analyze_command(CLI::App& app, AnalyzeArguments& arguments) {
@@ -138,37 +83,82 @@ void add_analyze_command(CLI::App& app, AnalyzeArguments& arguments) {
         ->check(CLI::ExistingFile);
     command.add_option("--graph", arguments.graph_file, "Graph to write: .png, .svg or .pdf");
     command.add_option("--json", arguments.json_file, "Results to write as JSON");
-    add_shared_options(command, arguments.shared);
+    command
+        .add_option("--scv", arguments.analysis.square_corner_velocity,
+                    "Square corner velocity [mm/s]")
+        ->check(CLI::PositiveNumber)
+        ->capture_default_str();
+    command
+        .add_option("--max-smoothing", arguments.analysis.max_smoothing,
+                    "Largest smoothing allowed")
+        ->check(CLI::PositiveNumber);
+    command
+        .add_option("--max-freq", arguments.analysis.max_frequency_hz,
+                    "Highest frequency shown [Hz]")
+        ->check(CLI::PositiveNumber)
+        ->capture_default_str();
+    add_theme_option(command, arguments.theme);
     command.callback([&arguments] { analyze(arguments); });
 }
 
 void add_measure_command(CLI::App& app, MeasureArguments& arguments) {
-    arguments.klipper_socket = printer_data_directory() / "comms" / "klippy.sock";
-    arguments.output_directory =
-        printer_data_directory() / "config" / "ShakeTune_results" / "input_shaper";
+    shaketune::ShaperCalibrationSettings& calibration = arguments.calibration;
+    arguments.klipper_socket = default_klipper_socket();
+    calibration.output_directory = default_shaper_output_directory();
     CLI::App& command =
         *app.add_subcommand("measure-shaper", "Shake the printer and find the best input shapers");
-    command.add_option("--axis", arguments.axes, "x, y or xy")
+    command.add_option("--axis", calibration.axes, "x, y or xy")
         ->check(CLI::IsMember({"x", "y", "xy"}))
         ->capture_default_str();
     command.add_option("--socket", arguments.klipper_socket, "API socket of Klipper")
         ->capture_default_str();
-    command.add_option("--output-dir", arguments.output_directory, "Folder for the graphs")
+    command.add_option("--output-dir", calibration.output_directory, "Folder for the graphs")
         ->capture_default_str();
-    command.add_flag("--keep-recordings", arguments.keep_recordings, "Keep the raw CSV files");
+    command.add_flag("--keep-recordings", calibration.keep_recordings,
+                     "Save the samples as CSV next to the graphs");
     command
-        .add_option("--freq-start", arguments.test.start_frequency_hz,
+        .add_option("--freq-start", calibration.test.start_frequency_hz,
                     "First frequency tested [Hz]")
         ->check(CLI::PositiveNumber);
-    command.add_option("--freq-end", arguments.test.end_frequency_hz, "Last frequency tested [Hz]")
+    command
+        .add_option("--freq-end", calibration.test.end_frequency_hz, "Last frequency tested [Hz]")
         ->check(CLI::PositiveNumber);
-    command.add_option("--hz-per-sec", arguments.test.hertz_per_second, "Speed of the sweep")
+    command.add_option("--hz-per-sec", calibration.test.hertz_per_second, "Speed of the sweep")
         ->check(CLI::PositiveNumber);
     command
-        .add_option("--accel-per-hz", arguments.test.acceleration_per_hertz, "Strength of the test")
+        .add_option("--accel-per-hz", calibration.test.acceleration_per_hertz,
+                    "Strength of the test")
         ->check(CLI::PositiveNumber);
-    add_shared_options(command, arguments.shared);
+    command
+        .add_option("--sweeping-period", calibration.test.sweeping_period_seconds,
+                    "Period of the slow movement under the vibration [s], 0 turns it off")
+        ->check(CLI::NonNegativeNumber);
+    command
+        .add_option("--scv", calibration.square_corner_velocity,
+                    "Square corner velocity [mm/s], default: the printer's")
+        ->check(CLI::PositiveNumber);
+    command.add_option("--max-smoothing", calibration.max_smoothing, "Largest smoothing allowed")
+        ->check(CLI::PositiveNumber);
+    command.add_option("--max-freq", calibration.max_frequency_hz, "Highest frequency shown [Hz]")
+        ->check(CLI::PositiveNumber)
+        ->capture_default_str();
+    add_theme_option(command, calibration.theme);
     command.callback([&arguments] { measure(arguments); });
+}
+
+void add_serve_command(CLI::App& app, shaketune::MacroServiceSettings& settings) {
+    settings.klipper_socket = default_klipper_socket();
+    settings.shaper_output_directory = default_shaper_output_directory();
+    CLI::App& command =
+        *app.add_subcommand("serve", "Wait for the macros of klipper/shaketune.cfg");
+    command.add_option("--socket", settings.klipper_socket, "API socket of Klipper")
+        ->capture_default_str();
+    command
+        .add_option("--output-dir", settings.shaper_output_directory,
+                    "Folder for the shaper graphs")
+        ->capture_default_str();
+    add_theme_option(command, settings.theme);
+    command.callback([&settings] { shaketune::serve_macros_forever(settings); });
 }
 
 }
@@ -178,8 +168,10 @@ int main(int argc, char** argv) {
     app.require_subcommand(1);
     AnalyzeArguments analyze_arguments;
     MeasureArguments measure_arguments;
+    shaketune::MacroServiceSettings service_settings;
     add_analyze_command(app, analyze_arguments);
     add_measure_command(app, measure_arguments);
+    add_serve_command(app, service_settings);
     try {
         app.parse(argc, argv);
         return EXIT_SUCCESS;
