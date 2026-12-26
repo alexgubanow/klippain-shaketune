@@ -1,6 +1,6 @@
 #include <fmt/format.h>
 
-#include <CLI/CLI.hpp>
+#include <CLI/CLI11.hpp>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>

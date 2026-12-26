@@ -11,18 +11,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(SHAKETUNE_STATIC "Link everything statically, so that the binary runs on any distribution" OFF)
 
-if(NOT EXISTS ${PROJECT_SOURCE_DIR}/third_party/fmt/CMakeLists.txt)
-  message(FATAL_ERROR "The libraries are missing, run: git submodule update --init")
-endif()
 set(CPLOTPLOT_BUILD_TESTS OFF)
 set(CPLOTPLOT_BUILD_EXAMPLES OFF)
-set(JSON_BuildTests OFF)
-foreach(library fmt json cli11 cplotplot)
-  add_subdirectory(third_party/${library} EXCLUDE_FROM_ALL SYSTEM)
-endforeach()
-add_library(pocketfft_headers INTERFACE)
-target_include_directories(pocketfft_headers SYSTEM INTERFACE third_party/pocketfft)
-target_compile_definitions(pocketfft_headers INTERFACE POCKETFFT_NO_MULTITHREADING)
+add_subdirectory(third_party/cplotplot EXCLUDE_FROM_ALL SYSTEM)
+add_library(header_libraries INTERFACE)
+target_include_directories(header_libraries SYSTEM INTERFACE
+  third_party/cli11 third_party/fmt third_party/json third_party/pocketfft)
+target_compile_definitions(header_libraries INTERFACE FMT_HEADER_ONLY POCKETFFT_NO_MULTITHREADING)
 
 add_library(shaketune_core STATIC
   src/accelerometer.cpp
@@ -43,13 +38,13 @@ add_library(shaketune_core STATIC
   src/vibration_sweep.cpp)
 target_include_directories(shaketune_core PUBLIC src)
 target_link_libraries(shaketune_core
-  PUBLIC nlohmann_json::nlohmann_json
-  PRIVATE fmt::fmt-header-only pocketfft_headers CPlotPlot::cplotplot)
+  PUBLIC header_libraries
+  PRIVATE CPlotPlot::cplotplot)
 target_compile_options(shaketune_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow
   -ffp-contract=off)
 
 add_executable(shaketune src/main.cpp)
-target_link_libraries(shaketune PRIVATE shaketune_core fmt::fmt-header-only CLI11::CLI11)
+target_link_libraries(shaketune PRIVATE shaketune_core)
 target_compile_options(shaketune PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 if(SHAKETUNE_STATIC)
   target_link_options(shaketune PRIVATE -static)
@@ -57,9 +52,9 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  add_subdirectory(third_party/doctest EXCLUDE_FROM_ALL SYSTEM)
   add_executable(core_test tests/shaper_test.cpp tests/klipper_test.cpp tests/motion_test.cpp)
-  target_link_libraries(core_test PRIVATE shaketune_core doctest::doctest)
+  target_include_directories(core_test SYSTEM PRIVATE third_party/doctest)
+  target_link_libraries(core_test PRIVATE shaketune_core)
   if(SHAKETUNE_STATIC)
     target_link_options(core_test PRIVATE -static)
   endif()
