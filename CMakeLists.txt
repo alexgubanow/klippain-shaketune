@@ -11,32 +11,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(SHAKETUNE_STATIC "Link everything statically, so that the binary runs on any distribution" OFF)
 
-include(FetchContent)
-FetchContent_Declare(fmt
-  GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-  GIT_TAG 12.2.1
-  SYSTEM)
-FetchContent_Declare(json
-  URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
-  URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
-  SYSTEM)
-FetchContent_Declare(cli11
-  GIT_REPOSITORY https://github.com/CLIUtils/CLI11.git
-  GIT_TAG v2.7.2
-  SYSTEM)
-FetchContent_Declare(pocketfft
-  GIT_REPOSITORY https://github.com/mreineck/pocketfft.git
-  GIT_TAG 2b80f5e8f323e5c5f5aa8f4f579265d9c364728d
-  SYSTEM)
+if(NOT EXISTS ${PROJECT_SOURCE_DIR}/third_party/fmt/CMakeLists.txt)
+  message(FATAL_ERROR "The libraries are missing, run: git submodule update --init")
+endif()
 set(CPLOTPLOT_BUILD_TESTS OFF)
 set(CPLOTPLOT_BUILD_EXAMPLES OFF)
-FetchContent_Declare(cplotplot
-  GIT_REPOSITORY https://github.com/alexgubanow/CPlotPlot.git
-  GIT_TAG 465ffca928030c1b3fab5ab5d4dc13321a42ef71
-  SYSTEM)
-FetchContent_MakeAvailable(fmt json cli11 pocketfft cplotplot)
+set(JSON_BuildTests OFF)
+foreach(library fmt json cli11 cplotplot)
+  add_subdirectory(third_party/${library} EXCLUDE_FROM_ALL SYSTEM)
+endforeach()
 add_library(pocketfft_headers INTERFACE)
-target_include_directories(pocketfft_headers SYSTEM INTERFACE ${pocketfft_SOURCE_DIR})
+target_include_directories(pocketfft_headers SYSTEM INTERFACE third_party/pocketfft)
 target_compile_definitions(pocketfft_headers INTERFACE POCKETFFT_NO_MULTITHREADING)
 
 add_library(shaketune_core STATIC
@@ -72,11 +57,7 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  FetchContent_Declare(doctest
-    GIT_REPOSITORY https://github.com/doctest/doctest.git
-    GIT_TAG v2.5.3
-    SYSTEM)
-  FetchContent_MakeAvailable(doctest)
+  add_subdirectory(third_party/doctest EXCLUDE_FROM_ALL SYSTEM)
   add_executable(core_test tests/shaper_test.cpp tests/klipper_test.cpp tests/motion_test.cpp)
   target_link_libraries(core_test PRIVATE shaketune_core doctest::doctest)
   if(SHAKETUNE_STATIC)
